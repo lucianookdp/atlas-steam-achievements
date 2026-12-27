@@ -31,7 +31,7 @@ Runs only on your Windows PC, and warns you before touching competitive games or
   one at a time, checks each with Steam, and stops if a result is uncertain.
 - Keeps the queue going if you close the browser tab, and keeps a history of what it sent.
 - Shows which Steam account is signed in, and sends nothing if it changed since.
-- English by default, Portuguese in one click.
+- English by default, Portuguese in one click. Nothing to install.
 
 <img src="docs/game.jpg" width="860" alt="Achievement list for one game, with rarity and unlock dates">
 
@@ -72,8 +72,8 @@ Atlas does not hide or disguise what it does.
 
 ### Getting started
 
-1. Install [Node.js 18.17+](https://nodejs.org/). On this page, click **Code > Download ZIP**
-   and extract it, keeping all files together. Open Steam.
+1. Download `Atlas-<version>-windows-x64.zip` from the [latest release](https://github.com/lucianookdp/atlas-steam-achievements/releases/latest)
+   and extract it, keeping all files together. Node.js is included. Open Steam.
 2. Double-click **`Abrir Atlas.cmd`**. Keep the console open; the app opens at
    [127.0.0.1:47621](http://127.0.0.1:47621). **`Somente leitura.cmd`** opens it with unlocking switched off.
 3. Pick a game, select achievements and click **Unlock**.
@@ -82,7 +82,8 @@ A game that is missing or has no list needs to be opened once through Steam.
 Close the console to stop Atlas. `npm test` runs on simulated data, without
 touching your Steam account.
 
-`npm run package` builds a ZIP that already includes Node.js.
+To run from the source code, install [Node.js 18.17+](https://nodejs.org/) and open the same file.
+`npm run package` builds the release ZIP.
 
 **License:** [zlib License](LICENSE.txt).
 
@@ -105,7 +106,7 @@ touching your Steam account.
   uma por vez, confere cada uma com a Steam e para se o resultado for incerto.
 - Continua a fila se você fechar a aba do navegador e guarda um histórico do que enviou.
 - Mostra qual conta Steam está conectada e não envia nada se ela tiver mudado.
-- Em inglês por padrão, português em um clique.
+- Em inglês por padrão, português em um clique. Nada para instalar.
 
 ### Travas de segurança
 
@@ -144,8 +145,8 @@ própria. O Atlas não esconde nem disfarça o que faz.
 
 ### Como usar
 
-1. Instale o [Node.js 18.17+](https://nodejs.org/). Nesta página, clique em **Code > Download ZIP**
-   e extraia, mantendo os arquivos juntos. Abra a Steam.
+1. Baixe `Atlas-<versão>-windows-x64.zip` na [versão mais recente](https://github.com/lucianookdp/atlas-steam-achievements/releases/latest)
+   e extraia, mantendo os arquivos juntos. O Node.js já vem incluído. Abra a Steam.
 2. Dê dois cliques em **`Abrir Atlas.cmd`**. Deixe o terminal aberto; o app abre em
    [127.0.0.1:47621](http://127.0.0.1:47621). **`Somente leitura.cmd`** abre com o desbloqueio desligado.
 3. Escolha um jogo, selecione as conquistas e clique em **Desbloquear**.
@@ -153,7 +154,8 @@ própria. O Atlas não esconde nem disfarça o que faz.
 Se um jogo não aparecer ou estiver sem lista, abra-o uma vez pela Steam. Feche o
 terminal para encerrar. `npm test` usa dados simulados, sem acessar sua conta Steam.
 
-`npm run package` monta um ZIP que já inclui o Node.js.
+Para rodar pelo código, instale o [Node.js 18.17+](https://nodejs.org/) e abra o mesmo arquivo.
+`npm run package` monta o ZIP da versão.
 
 **Licença:** [zlib License](LICENSE.txt).
 
