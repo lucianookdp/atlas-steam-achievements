@@ -1,0 +1,3 @@
+# Windows cannot run a .cmd file reliably without CRLF, and the ZIP from GitHub uses these rules.
+* text=auto
+*.cmd text eol=crlf

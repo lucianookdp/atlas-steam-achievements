@@ -1,7 +1,7 @@
 {
   "name": "atlas-steam-achievements",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
-  "scripts": { "start": "node server.js", "test": "node test.js" },
-  "engines": { "node": ">=18" }
+  "scripts": { "start": "node server.js", "test": "node test.js", "package": "node package.js" },
+  "engines": { "node": ">=18.17" }
 }

@@ -8,6 +8,8 @@ const ACTIONS = new Set(['probe', 'unlock']);
 const STAGES = new Set(['started', 'submitted', 'finished', 'failed']);
 const RESULTS = new Set(['confirmed', 'pending', 'unverified', 'already-unlocked']);
 
+function hashId(id) { return crypto.createHash('sha256').update(id).digest('hex').slice(0, 16); }
+
 function safeEvent(event) {
   if (!ACTIONS.has(event.action) || !STAGES.has(event.stage)) throw new Error('Evento de log inválido.');
   const entry = {
@@ -18,7 +20,7 @@ function safeEvent(event) {
   };
   if (/^\d{1,12}$/.test(String(event.appid))) entry.appid = String(event.appid);
   if (typeof event.achievementId === 'string' && event.achievementId) {
-    entry.achievementHash = crypto.createHash('sha256').update(event.achievementId).digest('hex').slice(0, 16);
+    entry.achievementHash = hashId(event.achievementId);
   }
   if (RESULTS.has(event.result)) entry.result = event.result;
   if (Number.isSafeInteger(event.elapsedMs) && event.elapsedMs >= 0) entry.elapsedMs = event.elapsedMs;
@@ -28,14 +30,17 @@ function safeEvent(event) {
 }
 
 function classifyError(error) {
+  if (error?.atlasCode) return error.atlasCode;
   const message = String(error?.message || '');
+  if (/assinatura válida/i.test(message)) return 'DLL_UNTRUSTED';
+  if (/jogo da Steam aberto/i.test(message)) return 'GAME_RUNNING';
+  if (/saber se há jogo/i.test(message)) return 'STATE_UNKNOWN';
   if (/tempo|time.?out/i.test(message)) return 'TIMEOUT';
   if (/biblioteca Steamworks|carregar a biblioteca/i.test(message)) return 'DLL_UNAVAILABLE';
   if (/conta.*mudou|conta mudou/i.test(message)) return 'ACCOUNT_CHANGED';
   if (/App ID.*corresponde/i.test(message)) return 'APP_MISMATCH';
   if (/StoreStats/i.test(message)) return 'STORE_FAILED';
   if (/conquista desconhecida/i.test(message)) return 'UNKNOWN_ACHIEVEMENT';
-  if (/Verifique a conta|verificação/i.test(message)) return 'PROBE_REQUIRED';
   if (/inválido|confirmação|uma conquista/i.test(message)) return 'INVALID_REQUEST';
   if (/SteamAPI_Init/i.test(message)) return 'STEAM_INIT_FAILED';
   return 'NATIVE_FAILURE';
@@ -58,7 +63,23 @@ function createActivityLog(root = __dirname) {
     } catch (error) { if (error.code !== 'ENOENT') throw error; }
     fs.appendFileSync(file, line, { encoding: 'utf8', mode: 0o600 });
   }
-  return { file, record };
+  // Newest first, one entry per achievement sent. An entry with neither result nor error never finished.
+  function history(limit) {
+    const sends = new Map();
+    for (const name of ['atlas-events.2.jsonl', 'atlas-events.1.jsonl', 'atlas-events.jsonl']) {
+      let lines;
+      try { lines = fs.readFileSync(path.join(directory, name), 'utf8').split('\n'); } catch { continue; }
+      for (const line of lines) {
+        let event;
+        try { event = JSON.parse(line); } catch { continue; }
+        if (event.action !== 'unlock' || !event.achievementHash) continue;
+        const { operation, appid, achievementHash, time, result = null, errorCode = null } = event;
+        sends.set(operation, { ...sends.get(operation), appid, achievementHash, time, result, errorCode });
+      }
+    }
+    return [...sends.values()].slice(-limit).reverse();
+  }
+  return { file, record, history };
 }
 
-module.exports = { createActivityLog, safeEvent, classifyError };
+module.exports = { createActivityLog, safeEvent, classifyError, hashId };

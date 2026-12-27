@@ -1,176 +1,173 @@
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
-const os = require('node:os');
-const { randomUUID, createHmac } = require('node:crypto');
-const { readSchema } = require('./steam-schema');
-const { getPublicCatalog } = require('./public-catalog');
-const { runNative, authorizeUnlock } = require('./steam-native');
-const { verifyUnlock } = require('./verify-unlock');
-const { createActivityLog, classifyError } = require('./activity-log');
+const { execFile } = require('node:child_process');
+const steam = require('./steam-client');
+const { system32 } = steam;
+const { readGame, readLibrary } = require('./steam-schema');
+const { getRarity, getCategories, getName, getIcon } = require('./store-info');
+const { runNative } = require('./steam-native');
+const { createUnlocker, fail } = require('./unlocker');
+const { createQueue, authorizeQueue } = require('./queue');
+const { createActivityLog, classifyError, hashId } = require('./activity-log');
 
 const ROOT = __dirname;
 const PORT = 47621;
-const ENABLE_EXPERIMENTAL_WRITES = process.env.ATLAS_ENABLE_EXPERIMENTAL_WRITES === '1';
-const MIME = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.svg': 'image/svg+xml' };
-let nativeBusy = false;
-const recentProbes = new Map();
-const PROBE_TTL_MS = 5 * 60 * 1000;
+const ORIGIN = `http://127.0.0.1:${PORT}`;
+const READ_ONLY = process.env.ATLAS_READ_ONLY === '1';
+const MIME = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.svg': 'image/svg+xml', '.jpg': 'image/jpeg', '.png': 'image/png' };
+const RECENT = 8;
+const HISTORY = 200;
+const MAX_BODY = 1_000_000;
+const PAGES = { '/': 'index.html', '/index.html': 'index.html', '/app.js': 'app.js', '/styles.css': 'styles.css', '/icon.svg': 'icon.svg' };
 const activityLog = createActivityLog(ROOT);
-const fingerprintSecret = randomUUID();
-function accountFingerprint(steamId) { return createHmac('sha256', fingerprintSecret).update(steamId).digest('hex').slice(0, 16); }
 
-function decodeVdf(value) { return value.replace(/\\\\/g, '\\').replace(/\\"/g, '"'); }
-function vdfValue(contents, key) {
-  const match = contents.match(new RegExp('"' + key + '"\\s+"((?:\\\\.|[^"\\\\])*)"', 'i'));
-  return match ? decodeVdf(match[1]) : null;
-}
-function libraryPaths() {
-  const bases = [
-    path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Steam'),
-    path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Steam'),
-    path.join(os.homedir(), '.steam', 'steam'),
-    path.join(os.homedir(), '.local', 'share', 'Steam')
-  ];
-  const libraries = new Set();
-  for (const base of bases) {
-    if (!fs.existsSync(base)) continue;
-    libraries.add(base);
-    const file = path.join(base, 'steamapps', 'libraryfolders.vdf');
-    if (!fs.existsSync(file)) continue;
-    const data = fs.readFileSync(file, 'utf8');
-    for (const match of data.matchAll(/"path"\s+"((?:\\.|[^"\\])*)"/gi)) libraries.add(decodeVdf(match[1]));
-  }
-  return [...libraries];
-}
-function installedGames() {
+const unlocker = createUnlocker({
+  inspectGame: steam.inspectGame,
+  installedIds: () => [...steam.installedGames().keys()],
+  getCategories,
+  runningGames: steam.runningGames,
+  runNative,
+  readAchievements: appid => readGame(steam.steamRoot(), steam.activeAccount(), appid, 'en')?.achievements || []
+});
+
+const queue = createQueue({ unlock: unlocker.unlock, account: steam.activeSteamId, record: activityLog.record });
+
+// The log keeps a hash instead of the achievement, so names are matched against Steam's own list.
+function history(lang) {
   const games = new Map();
-  for (const library of libraryPaths()) {
-    const dir = path.join(library, 'steamapps');
-    if (!fs.existsSync(dir)) continue;
-    for (const filename of fs.readdirSync(dir)) {
-      const match = /^appmanifest_(\d+)\.acf$/i.exec(filename);
-      if (!match) continue;
-      try {
-        const contents = fs.readFileSync(path.join(dir, filename), 'utf8');
-        const name = vdfValue(contents, 'name');
-        if (name && match[1] !== '228980') games.set(match[1], { appid: match[1], name, installed: true });
-      } catch { /* Ignore an unreadable manifest. */ }
-    }
-  }
-  return [...games.values()].sort((a, b) => a.name.localeCompare(b.name));
+  const find = (appid, hash) => {
+    if (!games.has(appid)) games.set(appid, new Map(readGame(steam.steamRoot(), steam.activeAccount(), appid, lang)?.achievements.map(item => [hashId(item.id), item])));
+    return games.get(appid).get(hash);
+  };
+  return activityLog.history(HISTORY).map(({ achievementHash, ...entry }) => {
+    const item = find(entry.appid, achievementHash);
+    return { ...entry, name: item?.name || null, icon: item?.icon || '' };
+  });
 }
-function send(res, status, body, type = 'application/json; charset=utf-8') {
+
+function library(lang = 'en') {
+  const root = steam.steamRoot();
+  const cached = readLibrary(root, steam.activeAccount(), lang);
+  const installed = steam.installedGames();
+  const names = steam.storeNames(root);
+  const games = [];
+  for (const appid of new Set([...cached.keys(), ...installed.keys()])) {
+    const game = cached.get(appid);
+    if (game ? !game.total : !installed.has(appid)) continue;
+    const official = installed.get(appid)?.name || names.get(appid);
+    games.push({ appid, name: official || game?.name || `App ${appid}`, official: Boolean(official), installed: installed.has(appid), total: game?.total || 0, unlocked: game?.unlocked || 0 });
+  }
+  const recent = [...cached.values()].flatMap(game => game.dated).sort((a, b) => b.time - a.time).slice(0, RECENT);
+  return { steamFound: Boolean(root), readOnly: READ_ONLY, account: steam.currentAccount(), games, recent };
+}
+
+function send(res, status, body, type = 'application/json; charset=utf-8', cache = 'no-store') {
   res.writeHead(status, {
     'Content-Type': type,
-    'Cache-Control': 'no-store',
+    'Cache-Control': cache,
     'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+    'Cross-Origin-Resource-Policy': 'same-origin',
     'Referrer-Policy': 'no-referrer',
     'X-Content-Type-Options': 'nosniff',
     'X-Frame-Options': 'DENY'
   });
   res.end(typeof body === 'string' || Buffer.isBuffer(body) ? body : JSON.stringify(body));
 }
+function sendError(res, status, error) { send(res, status, { error: error.message, code: classifyError(error) }); }
 function readJson(req) {
   return new Promise((resolve, reject) => {
     let body = ''; let failed = false;
+    req.setEncoding('utf8');
     req.on('data', chunk => {
-      body += chunk.toString('utf8');
-      if (body.length > 32_000 && !failed) { failed = true; reject(new Error('Requisição grande demais.')); req.destroy(); }
+      body += chunk;
+      if (body.length > MAX_BODY && !failed) { failed = true; reject(new Error('Requisição grande demais.')); req.destroy(); }
     });
     req.on('end', () => { if (failed) return; try { resolve(JSON.parse(body)); } catch { reject(new Error('JSON inválido.')); } });
     req.on('error', reject);
   });
 }
-const server = http.createServer((req, res) => {
-  const url = new URL(req.url, `http://127.0.0.1:${PORT}`);
-  if (req.headers.host !== `127.0.0.1:${PORT}` || (req.headers.origin && req.headers.origin !== `http://127.0.0.1:${PORT}`)) return send(res, 403, { error: 'Origem não permitida.' });
-  if (req.method === 'GET' && url.pathname === '/api/games') return send(res, 200, { games: installedGames() });
-  if (req.method === 'GET' && url.pathname === '/api/capabilities') return send(res, 200, { experimentalWritesEnabled: ENABLE_EXPERIMENTAL_WRITES, method: 'external-steamworks', isGameMod: false });
-  if (req.method === 'GET' && url.pathname === '/api/achievements') {
-    const appid = url.searchParams.get('appid') || '';
-    if (!/^\d{1,12}$/.test(appid)) return send(res, 400, { error: 'App ID inválido' });
-    for (const steamPath of libraryPaths()) {
-      try { const achievements = readSchema(steamPath, appid); if (achievements.length) return send(res, 200, { achievements, source: 'steam-local-cache' }); }
-      catch { /* Try the next Steam installation. */ }
+async function handleQueue(req, res, stop) {
+  if (READ_ONLY) return sendError(res, 403, fail('READ_ONLY', 'Modo somente leitura ativo.'));
+  if (req.headers['content-type']?.split(';')[0] !== 'application/json') return send(res, 415, { error: 'Use application/json.' });
+  try {
+    const body = await readJson(req);
+    if (stop) queue.stop();
+    else {
+      const request = authorizeQueue(body);
+      // The page shows the account it will use; if another one signed in since then, nothing is sent.
+      if ((steam.currentAccount()?.name ?? null) !== (body.account ?? null)) throw fail('ACCOUNT_CHANGED', 'A conta Steam mudou. Nada foi enviado.');
+      queue.start(request);
     }
-    return send(res, 200, { achievements: [], source: 'none' });
-  }
-  if (req.method === 'GET' && url.pathname === '/api/public-achievements') {
+    send(res, 200, { queue: queue.view() });
+  } catch (error) { if (!res.destroyed) sendError(res, 400, error); }
+}
+
+function handle(req, res) {
+  if (req.headers.host !== `127.0.0.1:${PORT}` || (req.headers.origin && req.headers.origin !== ORIGIN)) return send(res, 403, { error: 'Origem não permitida.' });
+  // Any website can request a malformed address, such as "//", so it must not reach new URL().
+  if (!URL.canParse(req.url, ORIGIN)) return send(res, 400, { error: 'Endereço inválido.' });
+  const url = new URL(req.url, ORIGIN);
+  // Another site must not learn which games are here by loading these addresses.
+  if (url.pathname.startsWith('/api/') && !['same-origin', 'none', undefined].includes(req.headers['sec-fetch-site'])) return send(res, 403, { error: 'Origem não permitida.' });
+  if (req.method === 'POST' && ['/api/queue', '/api/queue/stop'].includes(url.pathname)) return handleQueue(req, res, url.pathname.endsWith('/stop'));
+  if (req.method !== 'GET') return send(res, 405, { error: 'Método não permitido' });
+
+  const lang = url.searchParams.get('lang') === 'pt' ? 'pt' : 'en';
+  if (url.pathname === '/api/library') return send(res, 200, library(lang));
+  if (url.pathname === '/api/queue') return send(res, 200, { readOnly: READ_ONLY, queue: queue.view() });
+  if (url.pathname === '/api/history') return send(res, 200, { history: history(lang) });
+  if (url.pathname.startsWith('/api/')) {
     const appid = url.searchParams.get('appid') || '';
     if (!/^\d{1,12}$/.test(appid)) return send(res, 400, { error: 'App ID inválido' });
-    getPublicCatalog(appid)
-      .then(achievements => send(res, 200, { achievements, source: 'steam-public-percentages' }))
-      .catch(error => send(res, 502, { error: error.message }));
-    return;
+    if (url.pathname === '/api/achievements') {
+      const game = readGame(steam.steamRoot(), steam.activeAccount(), appid, lang);
+      return send(res, 200, { achievements: game?.achievements || [] });
+    }
+    if (url.pathname === '/api/art') {
+      const file = steam.findArt(appid, url.searchParams.get('kind'));
+      return file ? send(res, 200, fs.readFileSync(file), MIME[path.extname(file)], 'private, max-age=86400') : send(res, 404, { error: 'Não encontrado' });
+    }
+    if (url.pathname === '/api/icon') return getIcon(appid, url.searchParams.get('file') || '').then(image => send(res, 200, image, MIME['.jpg'], 'private, max-age=604800'), error => sendError(res, 404, error));
+    const lookup = { '/api/rarity': getRarity, '/api/name': getName, '/api/safety': unlocker.safety }[url.pathname];
+    if (lookup) return lookup(appid).then(result => send(res, 200, result), error => sendError(res, 502, error));
   }
-  if (req.method === 'POST' && (url.pathname === '/api/native-probe' || url.pathname === '/api/native-unlock')) {
-    if (url.pathname === '/api/native-unlock' && !ENABLE_EXPERIMENTAL_WRITES) return send(res, 403, { error: 'Modo somente leitura ativo. O envio experimental precisa ser habilitado localmente.' });
-    if (req.headers['content-type']?.split(';')[0] !== 'application/json') return send(res, 415, { error: 'Use application/json.' });
-    if (nativeBusy) return send(res, 409, { error: 'Aguarde a operação anterior terminar.' });
-    nativeBusy = true;
-    const operation = randomUUID();
-    const started = Date.now();
-    let logContext = { operation, action: url.pathname === '/api/native-unlock' ? 'unlock' : 'probe' };
-    readJson(req).then(async body => {
-      const mode = url.pathname === '/api/native-unlock' ? 'unlock' : 'probe';
-      if (mode === 'unlock') {
-        const authorized = authorizeUnlock(body);
-        logContext = { ...logContext, appid: authorized.appid, achievementId: authorized.ids[0] };
-        activityLog.record({ ...logContext, stage: 'started' });
-        const probe = recentProbes.get(authorized.appid);
-        recentProbes.delete(authorized.appid);
-        if (!probe || Date.now() - probe.time > PROBE_TTL_MS) throw new Error('Verifique a conta Steam novamente antes do envio.');
-        const result = await runNative(mode, authorized.appid, authorized.ids, libraryPaths, probe.steamId);
-        try { activityLog.record({ ...logContext, stage: 'submitted', count: result.submitted?.length || 0, elapsedMs: Date.now() - started }); }
-        catch (logError) { console.error('Falha ao gravar log local:', logError.code || 'UNKNOWN'); }
-        const verification = await verifyUnlock({
-          appid: authorized.appid,
-          steamId: probe.steamId,
-          id: authorized.ids[0],
-          readState: () => runNative('probe', authorized.appid, [], libraryPaths)
-        });
-        try { activityLog.record({ ...logContext, stage: 'finished', result: result.submitted?.length ? verification.status : 'already-unlocked', elapsedMs: Date.now() - started }); }
-        catch (logError) { console.error('Falha ao gravar log local:', logError.code || 'UNKNOWN'); }
-        return { ...result, verification };
-      }
-      if (!body || !/^\d{1,12}$/.test(String(body.appid))) throw new Error('App ID inválido.');
-      const appid = String(body.appid);
-      logContext = { ...logContext, appid };
-      activityLog.record({ ...logContext, stage: 'started' });
-      recentProbes.delete(appid);
-      return runNative(mode, appid, [], libraryPaths).then(result => {
-        if (!/^7656119\d{10}$/.test(result.steamId) || String(result.appId) !== appid) throw new Error('Não foi possível validar jogo e conta Steam.');
-        recentProbes.set(appid, { steamId: result.steamId, time: Date.now() });
-        activityLog.record({ ...logContext, stage: 'finished', count: result.total, elapsedMs: Date.now() - started });
-        return { ...result, accountFingerprint: accountFingerprint(result.steamId) };
-      });
-    }).then(result => { const { steamId, ...publicResult } = result; send(res, 200, publicResult); }).catch(error => {
-      try { activityLog.record({ ...logContext, stage: 'failed', errorCode: classifyError(error), elapsedMs: Date.now() - started }); }
-      catch (logError) { console.error('Falha ao gravar log local:', logError.code || 'UNKNOWN'); }
-      if (!res.destroyed) send(res, 400, { error: error.message });
-    }).finally(() => { nativeBusy = false; });
-    return;
-  }
-  if (req.method !== 'GET') return send(res, 405, { error: 'Método não permitido' });
-  const files = { '/': 'index.html', '/index.html': 'index.html', '/app.js': 'app.js', '/styles.css': 'styles.css', '/icon.svg': 'icon.svg' };
-  const filename = files[url.pathname];
+  const filename = PAGES[url.pathname];
   if (!filename) return send(res, 404, { error: 'Não encontrado' });
-  const filepath = path.join(ROOT, filename);
-  try { return send(res, 200, fs.readFileSync(filepath), MIME[path.extname(filepath)]); }
+  try { return send(res, 200, fs.readFileSync(path.join(ROOT, filename)), MIME[path.extname(filename)]); }
   catch { return send(res, 500, { error: 'Falha ao abrir arquivo' }); }
+}
+// An unexpected error answers that request instead of closing Atlas and stopping the queue.
+const server = http.createServer((req, res) => {
+  try { handle(req, res); } catch (error) {
+    console.error('Unexpected error:', error.message);
+    if (!res.headersSent) sendError(res, 500, error);
+  }
 });
+
+function openBrowser() {
+  if (process.platform === 'win32' && process.env.ATLAS_NO_BROWSER !== '1') execFile(system32('cmd.exe'), ['/c', 'start', '', ORIGIN], { windowsHide: true });
+}
+// Opening Atlas twice shows the one already running, unless it is in the other mode.
+async function showRunningAtlas() {
+  const running = await fetch(`${ORIGIN}/api/queue`, { signal: AbortSignal.timeout(3000) }).then(response => response.json()).catch(() => null);
+  if (running?.readOnly === READ_ONLY) {
+    console.log('Atlas was already open.');
+    return openBrowser();
+  }
+  console.error(typeof running?.readOnly === 'boolean' ? 'Atlas is already open in the other mode. Close its window and open this file again.' : `Port ${PORT} is in use. Close the previous Atlas window and open this file again.`);
+  process.exitCode = 1;
+}
+
 if (require.main === module) {
   server.on('error', error => {
-    if (error.code === 'EADDRINUSE') console.error('O Atlas ja esta aberto. Feche a janela anterior e abra este arquivo novamente.');
-    else console.error('Nao foi possivel abrir o Atlas:', error.message);
+    if (error.code === 'EADDRINUSE') return showRunningAtlas();
+    console.error('Could not open Atlas:', error.message);
     process.exitCode = 1;
   });
   server.listen(PORT, '127.0.0.1', () => {
-    const address = `http://127.0.0.1:${PORT}`;
-    console.log(`Interface disponível em ${address}`);
-    const { execFile } = require('node:child_process');
-    if (process.platform === 'win32') execFile('cmd', ['/c', 'start', '', address], { windowsHide: true });
+    console.log(`Atlas is ready at ${ORIGIN}`);
+    openBrowser();
   });
 }
-module.exports = { installedGames, libraryPaths, server, ENABLE_EXPERIMENTAL_WRITES };
+module.exports = { server, library, READ_ONLY };

@@ -14,6 +14,7 @@ using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using Microsoft.Win32;
 
 public static class SteamNative {
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
@@ -26,6 +27,8 @@ public static class SteamNative {
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     [return: MarshalAs(UnmanagedType.I1)]
     private delegate bool InitFn();
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate int InitFlatFn([In, Out] byte[] message);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate void VoidFn();
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -55,6 +58,33 @@ public static class SteamNative {
     [return: MarshalAs(UnmanagedType.I1)]
     private delegate bool RequestFn(IntPtr self);
 
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate void PipeFn(int pipe);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    [return: MarshalAs(UnmanagedType.I1)]
+    private delegate bool NextCallbackFn(int pipe, out CallbackMessage message);
+    [StructLayout(LayoutKind.Sequential)]
+    private struct CallbackMessage { public int user; public int id; public IntPtr data; public int size; }
+
+    // Last look before connecting: starting this script takes long enough for a game to be opened.
+    // 431960 is Wallpaper Engine; keep it in step with NOT_GAMES in steam-client.js.
+    public static void AssertNoGameRunning() {
+        using (RegistryKey steam = Registry.CurrentUser.OpenSubKey(@"Software\Valve\Steam")) {
+            object current = steam == null ? null : steam.GetValue("RunningAppID");
+            if (!(current is int)) throw new Exception("Não foi possível saber se há jogo aberto. Nada foi enviado.");
+            bool open = (int)current != 0 && (int)current != 431960;
+            using (RegistryKey apps = steam.OpenSubKey("Apps")) {
+                if (apps != null) foreach (string id in apps.GetSubKeyNames()) {
+                    if (id == "431960") continue;
+                    using (RegistryKey app = apps.OpenSubKey(id)) {
+                        object running = app == null ? null : app.GetValue("Running");
+                        if (running is int && (int)running != 0) open = true;
+                    }
+                }
+            }
+            if (open) throw new Exception("Há um jogo da Steam aberto. Nada foi enviado.");
+        }
+    }
     private static T Export<T>(IntPtr module, string name) where T : class {
         IntPtr ptr = GetProcAddress(module, name);
         if (ptr == IntPtr.Zero) throw new Exception("Steamworks não oferece " + name + ".");
@@ -72,8 +102,6 @@ public static class SteamNative {
         if (module == IntPtr.Zero) throw new Exception("Não foi possível carregar a biblioteca Steamworks do jogo (erro " + Marshal.GetLastWin32Error() + ").");
         bool initialized = false;
         try {
-            string initName = GetProcAddress(module, "SteamAPI_Init") != IntPtr.Zero ? "SteamAPI_Init" : "SteamAPI_InitSafe";
-            InitFn init = Export<InitFn>(module, initName);
             VoidFn shutdown = Export<VoidFn>(module, "SteamAPI_Shutdown");
             VoidFn callbacks = Export<VoidFn>(module, "SteamAPI_RunCallbacks");
             IntPtr accessor = IntPtr.Zero;
@@ -88,8 +116,36 @@ public static class SteamNative {
             GetFn get = Export<GetFn>(module, "SteamAPI_ISteamUserStats_GetAchievement");
             SetFn set = Export<SetFn>(module, "SteamAPI_ISteamUserStats_SetAchievement");
             StoreFn store = Export<StoreFn>(module, "SteamAPI_ISteamUserStats_StoreStats");
-            if (!init()) throw new Exception("SteamAPI_Init falhou. Abra a Steam, confirme que possui o jogo e tente novamente.");
+            if (mode == "unlock") AssertNoGameRunning();
+            // Steamworks 1.59 replaced SteamAPI_Init with SteamAPI_InitFlat, which returns 0 on success.
+            if (GetProcAddress(module, "SteamAPI_InitFlat") != IntPtr.Zero) {
+                byte[] message = new byte[1024];
+                if (Export<InitFlatFn>(module, "SteamAPI_InitFlat")(message) != 0)
+                    throw new Exception("SteamAPI_Init falhou: " + Encoding.UTF8.GetString(message).Split('\0')[0]);
+            } else {
+                string initName = GetProcAddress(module, "SteamAPI_Init") != IntPtr.Zero ? "SteamAPI_Init" : "SteamAPI_InitSafe";
+                if (!Export<InitFn>(module, initName)()) throw new Exception("SteamAPI_Init falhou. Abra a Steam, confirme que possui o jogo e tente novamente.");
+            }
             initialized = true;
+            // Newer libraries let the caller read each callback, which is how Steam reports that it stored the achievement.
+            Action pump = () => callbacks();
+            int storeResult = 0;
+            if (GetProcAddress(module, "SteamAPI_ManualDispatch_GetNextCallback") != IntPtr.Zero) {
+                Export<VoidFn>(module, "SteamAPI_ManualDispatch_Init")();
+                int pipe = Export<HandleFn>(module, "SteamAPI_GetHSteamPipe")();
+                PipeFn runFrame = Export<PipeFn>(module, "SteamAPI_ManualDispatch_RunFrame");
+                NextCallbackFn next = Export<NextCallbackFn>(module, "SteamAPI_ManualDispatch_GetNextCallback");
+                PipeFn free = Export<PipeFn>(module, "SteamAPI_ManualDispatch_FreeLastCallback");
+                pump = () => {
+                    CallbackMessage message;
+                    runFrame(pipe);
+                    while (next(pipe, out message)) {
+                        // UserStatsStored_t: 64-bit game id, whose low 24 bits are the App ID, then the result (1 is success).
+                        if (message.id == 1102 && message.size >= 12 && (Marshal.ReadInt64(message.data) & 0xFFFFFF) == expectedAppId) storeResult = Marshal.ReadInt32(message.data, 8);
+                        free(pipe);
+                    }
+                };
+            }
             IntPtr utilsAccessor = IntPtr.Zero;
             foreach (string version in new string[] { "v010", "v009", "v008", "v007" }) {
                 utilsAccessor = GetProcAddress(module, "SteamAPI_SteamUtils_" + version);
@@ -136,7 +192,7 @@ public static class SteamNative {
             }
             Dictionary<string, bool> available = null;
             for (int attempt = 0; attempt < 40; attempt++) {
-                callbacks();
+                pump();
                 uint n = count(stats);
                 if (n > 0 && n <= 5000) {
                     Dictionary<string, bool> next = new Dictionary<string, bool>(StringComparer.Ordinal);
@@ -176,7 +232,10 @@ public static class SteamNative {
                 }
                 if (changed.Count > 0) {
                     if (!store(stats)) throw new Exception("StoreStats falhou. A gravação não foi confirmada; consulte o estado novamente.");
-                    for (int i = 0; i < 10; i++) { callbacks(); Thread.Sleep(150); }
+                    for (int i = 0; i < 50 && storeResult == 0; i++) { Thread.Sleep(100); pump(); }
+                    if (storeResult > 1) throw new Exception("StoreStats falhou com o código " + storeResult + ". A gravação não foi confirmada; consulte o estado novamente.");
+                    byte saved;
+                    result.stored = storeResult == 1 && get(stats, Encoding.UTF8.GetBytes(ids[0] + "\0"), out saved) && saved != 0;
                 }
                 result.submitted = changed.ToArray();
                 result.alreadyUnlocked = ids.Length - changed.Count;
@@ -196,10 +255,14 @@ public static class SteamNative {
         public int total;
         public Dictionary<string, bool> achievements;
         public string[] submitted;
+        public bool stored;
         public int alreadyUnlocked;
     }
 }
 '@
+  # The library runs inside this process, so a replaced or modified copy is refused.
+  $signature = Get-AuthenticodeSignature -LiteralPath $DllPath
+  if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch '(^|, )O="?Valve\b') { throw 'Biblioteca da Steam sem assinatura válida da Valve. Nada foi enviado.' }
   $ids = @($inputData.ids | ForEach-Object { [string]$_ })
   $result = [SteamNative]::Run($DllPath, $Mode, $ids, $AppId, [string]$inputData.expectedSteamId)
   [Console]::Out.WriteLine(($result | ConvertTo-Json -Compress -Depth 6))

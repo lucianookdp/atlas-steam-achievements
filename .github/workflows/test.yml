@@ -1,0 +1,24 @@
+name: Test
+
+# Only runs when code changes, takes under a minute and never touches Steam.
+on:
+  push:
+    branches: [main]
+    paths: ['**.js', '**.ps1', '**.html', package.json, .github/workflows/test.yml]
+  pull_request:
+    paths: ['**.js', '**.ps1', '**.html', package.json, .github/workflows/test.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - run: node test.js
